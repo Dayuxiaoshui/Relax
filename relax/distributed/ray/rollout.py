@@ -3792,6 +3792,7 @@ class RolloutManager(ReloadableMixin):
         tp_size: int,
         timeout: float,
         prepared_target_reply: dict[str, Any] | None,
+        skip_patterns: list[str] | None = None,
     ) -> tuple[str, str]:
         """Attempt TENT one-sided weight clone from ``seed_engine`` to
         ``new_engine``.
@@ -3818,10 +3819,11 @@ class RolloutManager(ReloadableMixin):
             return "layout_mismatch", f"target tp_size={len(target_ranks)} != expected {tp_size}"
 
         transport_mode = str(getattr(Envs, "RELAX_SCALE_TENT_TRANSPORT", "auto") or "auto")
+        skip_kw = {"skip_patterns": list(skip_patterns)} if skip_patterns else {}
         seed_export = await self._invoke_tent_control(
             seed_engine,
             [
-                {"op": "export_seed", "hostname": master_address, "transport_mode": transport_mode}
+                {"op": "export_seed", "hostname": master_address, "transport_mode": transport_mode, **skip_kw}
                 for _ in range(tp_size)
             ],
             timeout=min(timeout, 60.0),
@@ -3852,6 +3854,7 @@ class RolloutManager(ReloadableMixin):
                 "hostname": master_address,
                 "transport_mode": transport_mode,
                 "peer_rank_info": target_ranks[r],
+                **skip_kw,
             }
             for r in range(tp_size)
         ]
@@ -4007,10 +4010,20 @@ class RolloutManager(ReloadableMixin):
                     return False
 
             # Out-of-lock TENT target preparation (memory_snapshot segment registration).
-            from relax.backends.sglang.tent_seed_sync import resolve_scale_weight_sync_backend
+            from relax.backends.sglang.tent_seed_sync import (
+                resolve_scale_weight_sync_backend,
+                resolve_seed_sync_skip_patterns,
+            )
 
-            scale_backend = resolve_scale_weight_sync_backend(getattr(self, "args", None))
+            manager_args = getattr(self, "args", None)
+            scale_backend = resolve_scale_weight_sync_backend(manager_args)
             transport_mode = str(getattr(Envs, "RELAX_SCALE_TENT_TRANSPORT", "auto") or "auto")
+            sglang_overrides = getattr(self, "sglang_overrides", None) or {}
+            effective_load_format = sglang_overrides.get(
+                "load_format", getattr(manager_args, "sglang_load_format", "auto")
+            )
+            tent_skip_patterns = resolve_seed_sync_skip_patterns(manager_args, load_format=effective_load_format)
+            tent_skip_kw = {"skip_patterns": tent_skip_patterns} if tent_skip_patterns else {}
             if scale_backend in ("auto", "tent"):
                 for idx, engine in enumerate(new_engines):
                     if engine is None:
@@ -4025,7 +4038,12 @@ class RolloutManager(ReloadableMixin):
                     prep_reply = await self._invoke_tent_control(
                         engine,
                         [
-                            {"op": "prepare_target", "hostname": target_host, "transport_mode": transport_mode}
+                            {
+                                "op": "prepare_target",
+                                "hostname": target_host,
+                                "transport_mode": transport_mode,
+                                **tent_skip_kw,
+                            }
                             for _ in range(tp_size)
                         ],
                         timeout=min(timeout, 60.0),
@@ -4057,6 +4075,7 @@ class RolloutManager(ReloadableMixin):
                                 "hostname": seed_host,
                                 "transport_mode": transport_mode,
                                 "warmup_peer_session_ids": per_rank_peer_sids[r],
+                                **tent_skip_kw,
                             }
                             for r in range(tp_size)
                         ],
@@ -4202,6 +4221,7 @@ class RolloutManager(ReloadableMixin):
                                 tp_size=tp_size,
                                 timeout=_rem,
                                 prepared_target_reply=prepared_tent_targets.get(idx),
+                                skip_patterns=tent_skip_patterns,
                             )
                             if tent_status == "tent_succeeded":
                                 tent_synced_indices.add(idx)

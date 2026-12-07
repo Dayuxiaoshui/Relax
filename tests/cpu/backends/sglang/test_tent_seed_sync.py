@@ -12,6 +12,7 @@ import torch
 
 import relax.backends.sglang.tent_seed_sync as tent_mod
 from relax.backends.sglang.tent_seed_sync import (
+    PLE_TABLE_PATTERN,
     TENT_SEED_SYNC_LOADER,
     TentSeedSyncPhase,
     coalesce_transfer_spans,
@@ -22,7 +23,9 @@ from relax.backends.sglang.tent_seed_sync import (
     get_cuda_malloc_segments,
     install_tent_seed_sync_hook,
     is_tent_seed_sync_enabled,
+    named_model_tensors,
     resolve_scale_weight_sync_backend,
+    resolve_seed_sync_skip_patterns,
     tent_seed_sync_loader,
 )
 
@@ -45,25 +48,33 @@ def test_tent_seed_sync_coalesce_spans_does_not_cross_segment_boundaries():
 
 def test_tent_seed_sync_get_cuda_malloc_segments_uses_allocator_snapshot():
     """Memory registration must use the physical cudaMalloc segment base and
-    total_size from memory_snapshot() when a parameter resides inside it."""
+    total_size from memory_snapshot() when a parameter or a non-zero-offset
+    sub-view (storage_offset > 0) resides inside it."""
     model = torch.nn.Linear(16, 8, bias=True)
     tensors = dict(model.named_parameters())
+    slab = torch.empty(1024, dtype=torch.uint8)
+    tensors["scale_subview_0"] = slab[:256]
+    tensors["scale_subview_1"] = slab[256:512]
     w_ptr = tensors["weight"].data_ptr()
     b_ptr = tensors["bias"].data_ptr()
-    seg_base = min(w_ptr, b_ptr) - 64
+    s_ptr = slab.data_ptr()
+    seg_base = min(w_ptr, b_ptr, s_ptr) - 64
+    seg_end = max(w_ptr + 512, b_ptr + 64, s_ptr + 1024) + 64
+    seg_total = seg_end - seg_base
 
     fake_snapshot = [
         {
             "address": seg_base,
-            "total_size": 4096,
+            "total_size": seg_total,
             "blocks": [
                 {"address": w_ptr, "size": 512, "state": "active_allocated"},
                 {"address": b_ptr, "size": 64, "state": "active_allocated"},
+                {"address": s_ptr, "size": 1024, "state": "active_allocated"},
             ],
         }
     ]
     segs = get_cuda_malloc_segments(tensors, snapshot_provider=lambda: fake_snapshot)
-    assert segs == [(seg_base, 4096)]
+    assert segs == [(seg_base, seg_total)]
 
 
 def test_tent_seed_sync_encode_and_sglang_dispatcher_aggregates_tp_rank1_failure(monkeypatch):
@@ -487,3 +498,72 @@ def test_tent_seed_sync_layout_digest_detects_shape_and_tp_mismatch():
     d_rank = compute_layout_digest(dict(m1.named_parameters()), tp_rank=1, tp_size=4)
     assert d_base != d_shape
     assert d_base != d_rank
+
+
+def test_tent_seed_sync_skips_frozen_ple_and_skip_param_patterns(monkeypatch):
+    """Verify frozen CPU-offloaded PLE tables and skip/freeze parameter
+    patterns (PR #873 scope) are excluded from seed weight cloning when
+    load_format != 'dummy'."""
+
+    class _Qwen4LikeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_parameter(
+                "model_layers_0_ple_weight",
+                torch.nn.Parameter(torch.ones(16, 4), requires_grad=False),
+            )
+            self.lm_head = torch.nn.Linear(4, 4, bias=False)
+
+        def named_parameters(self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True):
+            yield (
+                "model.layers.0.ple.ple_embedding.ngram_embedding.weight",
+                self._parameters["model_layers_0_ple_weight"],
+            )
+            yield "model.layers.0.indexer.k_proj.weight", torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
+            yield "lm_head.weight", self.lm_head.weight
+
+    model = _Qwen4LikeModel()
+
+    # 1. Default named_model_tensors automatically omits frozen CPU PLE table
+    default_tensors = named_model_tensors(model)
+    assert "model.layers.0.ple.ple_embedding.ngram_embedding.weight" not in default_tensors
+    assert set(default_tensors.keys()) == {"model.layers.0.indexer.k_proj.weight", "lm_head.weight"}
+
+    # 2. resolve_seed_sync_skip_patterns honors qwen38/qwen4 PLE skip flags, weight_sync_skip_params,
+    #    and Megatron freeze_params_name_list patterns (including Megatron's self_attention.indexer alias)
+    args = SimpleNamespace(
+        qwen4_skip_frozen_ple_sync=True,
+        freeze_params_name_list=[
+            r"self_attention\.indexer\.",
+            r"(^|\.)per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$",
+        ],
+        weight_sync_skip_params=None,
+    )
+    patterns = resolve_seed_sync_skip_patterns(args, load_format="auto")
+    assert PLE_TABLE_PATTERN in patterns
+    assert resolve_seed_sync_skip_patterns(args, load_format="dummy") == []
+
+    filtered_tensors = named_model_tensors(model, skip_patterns=patterns)
+    assert list(filtered_tensors.keys()) == ["lm_head.weight"]
+
+    # 3. export_seed and prepare_target with skip_patterns only register and export lm_head.weight
+    registered_batches: list[list[int]] = []
+
+    class _FakeEng:
+        def register_local_memory_batch(self, addrs, sizes):
+            registered_batches.append(list(addrs))
+
+        def unregister_local_memory_batch(self, addrs, sizes):
+            pass
+
+    monkeypatch.setattr(tent_mod, "create_tent_engine", lambda *a, **kw: (_FakeEng(), "host:15000", "tent:rdma"))
+    cmd = json.dumps({"op": "export_seed", "hostname": "127.0.0.1", "skip_patterns": patterns})
+    reply = tent_seed_sync_loader(
+        model,
+        [(cmd, torch.empty(0, dtype=torch.uint8))],
+        tp_rank=0,
+        tp_size=1,
+        tp_cpu_group=None,
+    )
+    assert reply["success"] is True
+    assert reply["ranks"][0]["ptrs"] == [int(model.lm_head.weight.data_ptr())]

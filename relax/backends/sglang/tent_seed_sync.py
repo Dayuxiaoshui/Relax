@@ -21,6 +21,7 @@ import bisect
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -37,6 +38,8 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 TENT_SEED_SYNC_LOADER = "relax.backends.sglang.tent_seed_sync.tent_seed_sync_loader"
+PLE_TABLE_PATTERN = r"(?:^|\.)(?:per_layer_embedding|ple)\.ple_embedding\.ngram_embedding(?:\.shard_\d+)?\.weight$"
+_PLE_TABLE_RE = re.compile(PLE_TABLE_PATTERN)
 _MAX_MR_CHUNK_BYTES = 8 * 1024**3
 _MAX_COALESCED_SPAN_BYTES = 512 * 1024**2
 _SUBMIT_CHUNK_SIZE = 256
@@ -100,10 +103,83 @@ def is_tent_seed_sync_enabled(args: Any = None) -> bool:
     return resolve_scale_weight_sync_backend(args) in ("auto", "tent")
 
 
-def named_model_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
-    """Return deterministic name -> parameter mapping for in-place weight
-    sync."""
-    return dict(model.named_parameters())
+def resolve_seed_sync_skip_patterns(args: Any = None, *, load_format: str = "auto") -> list[str]:
+    """Resolve parameter-name regexes that can be omitted during seed weight
+    cloning.
+
+    Follows the PR #873 parameter-omission contract:
+    - When ``load_format == 'dummy'``, the target replica has not loaded base
+      checkpoint weights from disk, so explicit skip/freeze regexes are not
+      applied (frozen CPU-offloaded PLE tables are still handled by
+      ``skip_frozen_cpu_ple``).
+    - Otherwise, collects ``--weight-sync-skip-params``,
+      ``--freeze-params-name-list``, and ``PLE_TABLE_PATTERN`` when
+      ``--qwen38-skip-frozen-ple-sync`` / ``--qwen4-skip-frozen-ple-sync`` is
+      enabled or when the freeze/skip list targets PLE n-gram tables.
+    """
+    if args is None:
+        return []
+    if str(load_format or "auto").strip().lower() == "dummy":
+        return []
+
+    raw_patterns: list[str] = []
+    for attr in ("weight_sync_skip_params", "freeze_params_name_list"):
+        items = getattr(args, attr, None) or []
+        if isinstance(items, str):
+            items = [items]
+        for pat in items:
+            if pat and pat not in raw_patterns:
+                raw_patterns.append(str(pat))
+
+    ple_flag = bool(
+        getattr(args, "qwen38_skip_frozen_ple_sync", False) or getattr(args, "qwen4_skip_frozen_ple_sync", False)
+    )
+    ple_probe_names = (
+        "model.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight",
+        "model.layers.0.ple.ple_embedding.ngram_embedding.weight",
+    )
+    if ple_flag or any(any(re.search(pat, probe) for probe in ple_probe_names) for pat in raw_patterns):
+        if PLE_TABLE_PATTERN not in raw_patterns:
+            raw_patterns.append(PLE_TABLE_PATTERN)
+    return raw_patterns
+
+
+def _matches_seed_sync_skip_pattern(name: str, compiled_patterns: Sequence[re.Pattern[str]]) -> bool:
+    if not compiled_patterns:
+        return False
+    megatron_alias = name.replace(".ple.", ".per_layer_embedding.").replace(".indexer.", ".self_attention.indexer.")
+    return any(p.search(name) or p.search(megatron_alias) for p in compiled_patterns)
+
+
+def named_model_tensors(
+    model: torch.nn.Module,
+    *,
+    skip_patterns: Sequence[str] | None = None,
+    skip_frozen_cpu_ple: bool = True,
+) -> dict[str, torch.Tensor]:
+    """Return deterministic name -> parameter mapping for in-place weight sync.
+
+    Omits:
+    - Frozen CPU-offloaded PLE tables (``Qwen4ExpPinnedHostEmbedding``, where
+      ``device.type == 'cpu'`` and ``requires_grad=False``) when
+      ``skip_frozen_cpu_ple`` is True.
+    - Parameters matching ``skip_patterns`` (tested against both SGLang and
+      Megatron canonical names).
+    """
+    compiled = [re.compile(p) for p in (skip_patterns or ()) if p]
+    tensors: dict[str, torch.Tensor] = {}
+    for name, param in model.named_parameters():
+        if (
+            skip_frozen_cpu_ple
+            and not param.requires_grad
+            and getattr(param.device, "type", None) == "cpu"
+            and _PLE_TABLE_RE.search(name)
+        ):
+            continue
+        if compiled and _matches_seed_sync_skip_pattern(name, compiled):
+            continue
+        tensors[name] = param
+    return tensors
 
 
 def compute_layout_digest(tensors: dict[str, torch.Tensor], tp_rank: int, tp_size: int) -> str:
@@ -125,10 +201,13 @@ def get_cuda_malloc_segments(
 
     CUDA IPC (NVLink) and RDMA memory registration require registering the
     physical cudaMalloc segment base and size rather than arbitrary sub-
-    allocated tensor offsets. Falls back to per-tensor spans when no snapshot
-    is available.
+    allocated tensor offsets. Marks all sub-view pointers within an active
+    allocated segment range ``[addr, addr + total_size)`` as covered so shared-
+    storage sub-views (``storage_offset > 0``) never trigger duplicate MR
+    registrations. Falls back to per-tensor spans when no snapshot is
+    available.
     """
-    ptrs = {t.data_ptr() for t in tensors.values() if t.numel() > 0}
+    ptrs = {int(t.data_ptr()) for t in tensors.values() if t.numel() > 0}
     if not ptrs:
         return []
     if snapshot_provider is not None:
@@ -141,21 +220,24 @@ def get_cuda_malloc_segments(
     segments: list[tuple[int, int]] = []
     covered: set[int] = set()
     for seg in snapshot:
+        addr = int(seg["address"])
+        total_size = int(seg["total_size"])
         blocks = seg.get("blocks", [])
-        matching = [
-            int(b["address"])
-            for b in blocks
-            if b.get("state") == "active_allocated" and int(b.get("address", -1)) in ptrs
-        ]
-        if matching:
-            addr = int(seg["address"])
-            total_size = int(seg["total_size"])
-            if 0 < total_size <= max_chunk_bytes:
-                segments.append((addr, total_size))
-                covered.update(matching)
+        active_blocks = [b for b in blocks if b.get("state") == "active_allocated"]
+        if not active_blocks:
+            continue
+        seg_ptrs = [p for p in ptrs if addr <= p < addr + total_size]
+        block_match = any(int(b.get("address", -1)) in ptrs for b in active_blocks)
+        if (seg_ptrs or block_match) and 0 < total_size <= max_chunk_bytes:
+            segments.append((addr, total_size))
+            covered.update(seg_ptrs)
+            for b in active_blocks:
+                b_addr = int(b.get("address", -1))
+                if b_addr in ptrs:
+                    covered.add(b_addr)
 
     for tensor in tensors.values():
-        if tensor.numel() > 0 and tensor.data_ptr() not in covered:
+        if tensor.numel() > 0 and int(tensor.data_ptr()) not in covered:
             segments.append((int(tensor.data_ptr()), int(tensor.numel() * tensor.element_size())))
     return sorted(set(segments))
 
@@ -440,7 +522,13 @@ def _run_rank_command(model: torch.nn.Module, command: dict[str, Any], tp_rank: 
     op = command.get("op")
     hostname = command.get("hostname") or "127.0.0.1"
     transport_mode = command.get("transport_mode", "auto")
-    tensors = named_model_tensors(model)
+    skip_patterns = tuple(str(p) for p in (command.get("skip_patterns") or ()) if p)
+    skip_frozen_cpu_ple = bool(command.get("skip_frozen_cpu_ple", True))
+    tensors = named_model_tensors(
+        model,
+        skip_patterns=skip_patterns,
+        skip_frozen_cpu_ple=skip_frozen_cpu_ple,
+    )
     layout_digest = compute_layout_digest(tensors, tp_rank, tp_size)
     storage_ids = {name: t.untyped_storage()._cdata for name, t in tensors.items()}
 
@@ -450,6 +538,8 @@ def _run_rank_command(model: torch.nn.Module, command: dict[str, Any], tp_rank: 
             state.get("layout_digest") != layout_digest
             or state.get("storage_ids") != storage_ids
             or state.get("transport_mode") != transport_mode
+            or state.get("skip_patterns") != skip_patterns
+            or state.get("skip_frozen_cpu_ple") != skip_frozen_cpu_ple
         ):
             _retire_state(model, "_relax_tent_seed_state")
             state = None
@@ -464,6 +554,8 @@ def _run_rank_command(model: torch.nn.Module, command: dict[str, Any], tp_rank: 
                 "session_id": sid,
                 "protocol": protocol,
                 "transport_mode": transport_mode,
+                "skip_patterns": skip_patterns,
+                "skip_frozen_cpu_ple": skip_frozen_cpu_ple,
                 "layout_digest": layout_digest,
                 "segments": segs,
                 "storage_ids": storage_ids,
